@@ -628,9 +628,10 @@ namespace ArchonBatchUpload
             {
                 Image logoImg = new Image();
                 logoImg.Source = appIcon;
-                logoImg.Width = 17;
-                logoImg.Height = 17;
+                logoImg.Width = 20;
+                logoImg.Height = 20;
                 logoImg.Margin = new Thickness(0, 0, 8, 0);
+                RenderOptions.SetBitmapScalingMode(logoImg, BitmapScalingMode.HighQuality);
                 logoImg.Effect = new DropShadowEffect() { Color = ((SolidColorBrush)P.Accent).Color, BlurRadius = 8, ShadowDepth = 0, Opacity = 0.9 };
                 titlePanel.Children.Add(logoImg);
             }
@@ -1384,7 +1385,17 @@ namespace ArchonBatchUpload
                     MemoryStream ms = new MemoryStream();
                     s.CopyTo(ms);
                     ms.Position = 0;
-                    return BitmapFrame.Create(ms, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                    IconBitmapDecoder decoder = new IconBitmapDecoder(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                    BitmapFrame bestFrame = null;
+                    foreach (BitmapFrame frame in decoder.Frames)
+                    {
+                        if (bestFrame == null || frame.PixelWidth > bestFrame.PixelWidth)
+                        {
+                            bestFrame = frame;
+                        }
+                    }
+                    if (bestFrame != null && bestFrame.CanFreeze) bestFrame.Freeze();
+                    return bestFrame;
                 }
             }
             catch { }

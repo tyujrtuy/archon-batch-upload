@@ -29,8 +29,8 @@
 
 ## 快速使用
 
-1. 前往 **[Releases](https://github.com/tyujrtuy/archon-batch-upload/releases/tag/v1.1.0)** 下载 `Archon_Batch_Upload.exe`（`414,720` 字节，约 `405 KB`）。
-   - `v1.1.0` SHA-256：`038E2748361AB9CAA59CD0218E34D7EDD3C1C18D7569426D87A60350431C7C01`
+1. 前往 **[Releases](https://github.com/tyujrtuy/archon-batch-upload/releases/tag/v1.1.0)** 下载 `Archon_Batch_Upload.exe`（`415,232` 字节，约 `405 KB`）。
+   - `v1.1.0` SHA-256：`08933AF299E64EE42AE03D732A2CB11FC6BAC860BD1F478F7053449975FDE257`
 2. 先确认本机 **Archon App** 已完成登录并处于关闭或可接管状态（开始上传前工具会自动清理残留 Archon 进程，以免单实例冲突）。
 3. 双击打开 `Archon_Batch_Upload.exe`，确认上方「Archon 程序」已正确识别；如未自动识别，点击「定位...」选择 `Archon App.exe`。
 4. 将需要上传的 `WoWCombatLog*.txt` 文件（或整个 `Logs` 文件夹）直接拖入窗口，或点击「添加...」多选加入队列。
