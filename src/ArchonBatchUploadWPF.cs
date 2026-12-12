@@ -89,12 +89,17 @@ namespace ArchonBatchUpload
         {
             get
             {
-                if (_status == "已完成") return P.AccentGreen;
-                if (_status == "上传中...") return P.AccentGold;
-                if (!string.IsNullOrEmpty(_status) && _status.Contains("失败")) return P.AccentRed;
+                if (!string.IsNullOrEmpty(_status))
+                {
+                    if (_status.StartsWith("已完成")) return P.AccentGreen;
+                    if (_status.Contains("失败")) return P.AccentRed;
+                    if (_status.StartsWith("上传中") || _status.StartsWith("切分") || _status.StartsWith("扫描") || _status.StartsWith("超限")) return P.AccentGold;
+                }
                 return P.Muted;
             }
         }
+
+        public bool IsOversized { get { return FileSize > CombatLogSplitter.ARCHON_MAX_BYTES; } }
 
         public string ReportCode { get; set; }
         public string ReportUrl { get; set; }
@@ -112,7 +117,362 @@ namespace ArchonBatchUpload
             FileName = fi.Name;
             FileSize = fi.Exists ? fi.Length : 0;
             SizeDisplay = string.Format("{0:F1} MB", (double)FileSize / (1024 * 1024));
-            Status = "等待就绪";
+            Status = IsOversized
+                ? string.Format("超限 (分{0}段)", CombatLogSplitter.EstimatePartCount(FileSize))
+                : "等待就绪";
+        }
+    }
+
+    public class LogSplitSegment
+    {
+        public int Index { get; set; }
+        public int Total { get; set; }
+        public long StartOffset { get; set; }
+        public long EndOffset { get; set; }
+        public string HeaderToPrepend { get; set; }
+        public string BoundaryReason { get; set; }
+
+        public long RawBytes { get { return Math.Max(0L, EndOffset - StartOffset); } }
+        public long EstimatedBytes
+        {
+            get
+            {
+                long hdrBytes = string.IsNullOrEmpty(HeaderToPrepend) ? 0L : Encoding.UTF8.GetByteCount(HeaderToPrepend);
+                return RawBytes + hdrBytes;
+            }
+        }
+    }
+
+    public static class CombatLogSplitter
+    {
+        public const long ARCHON_MAX_BYTES = 3500000000L;    // Archon 35e8 字节硬上限 (约 3.26 GB)
+        public const long SAFE_PART_MAX_BYTES = 3400000000L; // 留 100 MB 安全余量
+        public const long TARGET_PART_BYTES = 3200000000L;   // 均衡切分目标大小
+
+        private class SplitCandidate
+        {
+            public long Offset;
+            public int Tier; // 1=原生头(脱战), 2=Encounter/M+结束, 3=切图(脱战), 4=脱战换行, 5=原生头(战斗中), 6=硬切兜底
+            public bool StartsWithHeader;
+            public string HeaderAtOffset;
+            public string Reason;
+        }
+
+        public static int EstimatePartCount(long fileSize, long targetPartBytes = TARGET_PART_BYTES)
+        {
+            if (fileSize <= ARCHON_MAX_BYTES) return 1;
+            long eff = Math.Max(1024L, targetPartBytes);
+            int n = (int)((fileSize + eff - 1L) / eff);
+            return n < 2 ? 2 : n;
+        }
+
+        private static bool StartsWithAscii(byte[] buf, int start, int len, string token)
+        {
+            int tLen = token.Length;
+            if (start < 0 || start + tLen > len) return false;
+            for (int i = 0; i < tLen; i++)
+            {
+                if (buf[start + i] != (byte)token[i]) return false;
+            }
+            return true;
+        }
+
+        private static int FindEventOffset(byte[] buf, int len)
+        {
+            int limit = len - 2;
+            for (int i = 0; i <= limit; i++)
+            {
+                if (buf[i] == 0x20 && buf[i + 1] == 0x20)
+                {
+                    int p = i + 2;
+                    while (p < len && buf[p] == 0x20) p++;
+                    return p;
+                }
+            }
+            return -1;
+        }
+
+        public static List<LogSplitSegment> ComputeSplitPlan(string filePath, long maxPartBytes, long targetPartBytes, CancellationToken token)
+        {
+            FileInfo fi = new FileInfo(filePath);
+            if (!fi.Exists) throw new FileNotFoundException("找不到日志文件", filePath);
+            long fileSize = fi.Length;
+
+            if (fileSize <= maxPartBytes)
+            {
+                List<LogSplitSegment> single = new List<LogSplitSegment>();
+                single.Add(new LogSplitSegment() {
+                    Index = 1, Total = 1, StartOffset = 0, EndOffset = fileSize,
+                    HeaderToPrepend = null, BoundaryReason = "未超限无需切分"
+                });
+                return single;
+            }
+
+            List<SplitCandidate> candidates = new List<SplitCandidate>();
+            string firstHeader = null;
+            string latestHeader = null;
+            bool inEncounter = false;
+            bool inChallenge = false;
+            long sampleStep = Math.Max(256L, maxPartBytes / 1000L);
+            long lastSampleOffset = 0L;
+
+            byte[] ioBuf = new byte[4 * 1024 * 1024];
+            byte[] lineBuf = new byte[2048];
+            int lineBufLen = 0;
+            long lineStart = 0L;
+            long pos = 0L;
+
+            using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, ioBuf.Length))
+            {
+                int bytesRead;
+                while ((bytesRead = fs.Read(ioBuf, 0, ioBuf.Length)) > 0)
+                {
+                    token.ThrowIfCancellationRequested();
+
+                    for (int i = 0; i < bytesRead; i++)
+                    {
+                        byte b = ioBuf[i];
+                        if (b == 0x0A)
+                        {
+                            long nextLineStart = pos + i + 1L;
+                            int cleanLen = lineBufLen;
+                            if (cleanLen > 0 && lineBuf[cleanLen - 1] == 0x0D) cleanLen--;
+
+                            int evIdx = FindEventOffset(lineBuf, cleanLen);
+                            if (evIdx >= 0)
+                            {
+                                if (StartsWithAscii(lineBuf, evIdx, cleanLen, "COMBAT_LOG_VERSION,"))
+                                {
+                                    string hdrText = Encoding.UTF8.GetString(lineBuf, 0, cleanLen) + "\r\n";
+                                    if (firstHeader == null) firstHeader = hdrText;
+                                    latestHeader = hdrText;
+                                    if (lineStart > 0L)
+                                    {
+                                        candidates.Add(new SplitCandidate() {
+                                            Offset = lineStart,
+                                            Tier = (!inEncounter && !inChallenge) ? 1 : 5,
+                                            StartsWithHeader = true,
+                                            HeaderAtOffset = latestHeader,
+                                            Reason = (!inEncounter && !inChallenge) ? "原生 COMBAT_LOG_VERSION 间隙" : "重载/新日志会话间隙"
+                                        });
+                                    }
+                                }
+                                else if (StartsWithAscii(lineBuf, evIdx, cleanLen, "ENCOUNTER_START,"))
+                                {
+                                    inEncounter = true;
+                                }
+                                else if (StartsWithAscii(lineBuf, evIdx, cleanLen, "ENCOUNTER_END,"))
+                                {
+                                    inEncounter = false;
+                                    if (!inChallenge && nextLineStart < fileSize)
+                                    {
+                                        candidates.Add(new SplitCandidate() {
+                                            Offset = nextLineStart,
+                                            Tier = 2,
+                                            StartsWithHeader = false,
+                                            HeaderAtOffset = latestHeader ?? firstHeader,
+                                            Reason = "首领战结束间隙"
+                                        });
+                                    }
+                                }
+                                else if (StartsWithAscii(lineBuf, evIdx, cleanLen, "CHALLENGE_MODE_START,"))
+                                {
+                                    inChallenge = true;
+                                }
+                                else if (StartsWithAscii(lineBuf, evIdx, cleanLen, "CHALLENGE_MODE_END,"))
+                                {
+                                    inChallenge = false;
+                                    if (!inEncounter && nextLineStart < fileSize)
+                                    {
+                                        candidates.Add(new SplitCandidate() {
+                                            Offset = nextLineStart,
+                                            Tier = 2,
+                                            StartsWithHeader = false,
+                                            HeaderAtOffset = latestHeader ?? firstHeader,
+                                            Reason = "大秘境结束间隙"
+                                        });
+                                    }
+                                }
+                                else if (StartsWithAscii(lineBuf, evIdx, cleanLen, "ZONE_CHANGE,") ||
+                                         StartsWithAscii(lineBuf, evIdx, cleanLen, "MAP_CHANGE,"))
+                                {
+                                    if (!inEncounter && !inChallenge && lineStart > 0L)
+                                    {
+                                        candidates.Add(new SplitCandidate() {
+                                            Offset = lineStart,
+                                            Tier = 3,
+                                            StartsWithHeader = false,
+                                            HeaderAtOffset = latestHeader ?? firstHeader,
+                                            Reason = "区域/地图切换间隙"
+                                        });
+                                    }
+                                }
+                            }
+
+                            if (lineStart > 0L && (lineStart - lastSampleOffset) >= sampleStep)
+                            {
+                                lastSampleOffset = lineStart;
+                                candidates.Add(new SplitCandidate() {
+                                    Offset = lineStart,
+                                    Tier = (!inEncounter && !inChallenge) ? 4 : 6,
+                                    StartsWithHeader = false,
+                                    HeaderAtOffset = latestHeader ?? firstHeader,
+                                    Reason = (!inEncounter && !inChallenge) ? "脱战换行间隙" : "超长连续战斗硬切兜底"
+                                });
+                            }
+
+                            lineStart = nextLineStart;
+                            lineBufLen = 0;
+                        }
+                        else
+                        {
+                            if (lineBufLen < lineBuf.Length) lineBuf[lineBufLen++] = b;
+                        }
+                    }
+
+                    pos += bytesRead;
+                }
+            }
+
+            long headerReserve = !string.IsNullOrEmpty(firstHeader)
+                ? (long)Encoding.UTF8.GetByteCount(firstHeader) + 64L
+                : 256L;
+            if (headerReserve * 2L >= maxPartBytes) headerReserve = Math.Max(64L, maxPartBytes / 10L);
+
+            long effectiveTarget = Math.Min(targetPartBytes, maxPartBytes - headerReserve);
+            if (effectiveTarget < 256L) effectiveTarget = Math.Max(256L, maxPartBytes - headerReserve);
+
+            List<SplitCandidate> chosenCuts = new List<SplitCandidate>();
+            long curStart = 0L;
+
+            while ((fileSize - curStart) + (curStart > 0L ? headerReserve : 0L) > maxPartBytes)
+            {
+                long curHeaderCost = curStart > 0L ? headerReserve : 0L;
+                long remaining = fileSize - curStart;
+                int remParts = Math.Max(2, (int)((remaining + curHeaderCost + effectiveTarget - 1L) / effectiveTarget));
+                long ideal = curStart + remaining / remParts;
+                long minLegal = curStart + 1L;
+                long maxLegal = Math.Min(fileSize - 1L, curStart + maxPartBytes - curHeaderCost);
+                if (maxLegal < minLegal) maxLegal = Math.Min(fileSize - 1L, curStart + maxPartBytes);
+
+                long preferredMin = Math.Max(minLegal, fileSize - (long)(remParts - 1) * (maxPartBytes - headerReserve));
+                if (preferredMin > maxLegal) preferredMin = minLegal;
+
+                long windowRadius = Math.Max(256L, effectiveTarget / 4L);
+                long winLow = Math.Max(preferredMin, ideal - windowRadius);
+                long winHigh = Math.Min(maxLegal, ideal + windowRadius);
+
+                SplitCandidate best = null;
+                if (winLow <= winHigh) best = PickBestCandidate(candidates, winLow, winHigh, ideal);
+                if (best == null) best = PickBestCandidate(candidates, preferredMin, maxLegal, ideal);
+                if (best == null) best = PickBestCandidate(candidates, minLegal, maxLegal, ideal);
+                if (best == null)
+                {
+                    best = new SplitCandidate() {
+                        Offset = maxLegal,
+                        Tier = 6,
+                        StartsWithHeader = false,
+                        HeaderAtOffset = latestHeader ?? firstHeader,
+                        Reason = "强制字节上限切分"
+                    };
+                }
+
+                chosenCuts.Add(best);
+                curStart = best.Offset;
+            }
+
+            List<LogSplitSegment> segments = new List<LogSplitSegment>();
+            int totalParts = chosenCuts.Count + 1;
+            long segStart = 0L;
+
+            for (int idx = 0; idx < chosenCuts.Count; idx++)
+            {
+                SplitCandidate cut = chosenCuts[idx];
+                string prevHdr = (idx == 0) ? null : (chosenCuts[idx - 1].StartsWithHeader ? null : (chosenCuts[idx - 1].HeaderAtOffset ?? firstHeader));
+                string reason = (idx == 0) ? "起始段" : chosenCuts[idx - 1].Reason;
+                segments.Add(new LogSplitSegment() {
+                    Index = idx + 1,
+                    Total = totalParts,
+                    StartOffset = segStart,
+                    EndOffset = cut.Offset,
+                    HeaderToPrepend = prevHdr,
+                    BoundaryReason = reason
+                });
+                segStart = cut.Offset;
+            }
+
+            SplitCandidate lastCut = chosenCuts[chosenCuts.Count - 1];
+            segments.Add(new LogSplitSegment() {
+                Index = totalParts,
+                Total = totalParts,
+                StartOffset = segStart,
+                EndOffset = fileSize,
+                HeaderToPrepend = lastCut.StartsWithHeader ? null : (lastCut.HeaderAtOffset ?? firstHeader),
+                BoundaryReason = lastCut.Reason
+            });
+
+            return segments;
+        }
+
+        private static SplitCandidate PickBestCandidate(List<SplitCandidate> candidates, long low, long high, long ideal)
+        {
+            SplitCandidate best = null;
+            long bestDist = long.MaxValue;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                SplitCandidate c = candidates[i];
+                if (c.Offset < low || c.Offset > high) continue;
+                long dist = Math.Abs(c.Offset - ideal);
+                if (best == null || c.Tier < best.Tier || (c.Tier == best.Tier && dist < bestDist))
+                {
+                    best = c;
+                    bestDist = dist;
+                }
+            }
+            return best;
+        }
+
+        public static void WriteSegmentToFile(string srcPath, LogSplitSegment seg, string destPath, CancellationToken token)
+        {
+            string root = Path.GetPathRoot(destPath);
+            if (!string.IsNullOrEmpty(root))
+            {
+                DriveInfo di = new DriveInfo(root);
+                long needed = seg.EstimatedBytes + 100L * 1024L * 1024L;
+                if (di.IsReady && di.AvailableFreeSpace < needed)
+                {
+                    throw new IOException(string.Format("中转分区 {0} 剩余空间不足（需至少 {1:F1} MB，当前可用 {2:F1} MB）",
+                        root, (double)needed / (1024 * 1024), (double)di.AvailableFreeSpace / (1024 * 1024)));
+                }
+            }
+
+            string destDir = Path.GetDirectoryName(destPath);
+            if (!string.IsNullOrEmpty(destDir) && !Directory.Exists(destDir)) Directory.CreateDirectory(destDir);
+
+            byte[] buf = new byte[4 * 1024 * 1024];
+            using (FileStream dst = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None, buf.Length))
+            {
+                if (!string.IsNullOrEmpty(seg.HeaderToPrepend))
+                {
+                    byte[] hdrBytes = new UTF8Encoding(false).GetBytes(seg.HeaderToPrepend);
+                    dst.Write(hdrBytes, 0, hdrBytes.Length);
+                }
+
+                using (FileStream src = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, buf.Length))
+                {
+                    src.Seek(seg.StartOffset, SeekOrigin.Begin);
+                    long left = seg.RawBytes;
+                    while (left > 0L)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int toRead = left > buf.Length ? buf.Length : (int)left;
+                        int read = src.Read(buf, 0, toRead);
+                        if (read <= 0) break;
+                        dst.Write(buf, 0, read);
+                        left -= read;
+                    }
+                }
+            }
         }
     }
 
@@ -169,6 +529,7 @@ namespace ArchonBatchUpload
 
         private CheckBox _chkAutoDelete;
         private CheckBox _chkSmartStaging;
+        private CheckBox _chkAutoSplit;
         private CheckBox _chkOpenReport;
 
         private Button _btnStartUpload;
@@ -657,6 +1018,10 @@ namespace ArchonBatchUpload
             SetTip(_chkSmartStaging, "在同一分区建立 NTFS 硬链接，不复制文件内容，用于规避 Archon 读取中文路径时的 ENOENT 错误。");
             advStack.Children.Add(_chkSmartStaging);
 
+            _chkAutoSplit = CreateCheckBox("单份超过 3.26 GB (35e8 字节) 时，按脱战间隙最少段自动切分上传", true);
+            SetTip(_chkAutoSplit, "Archon 单文件上限为 3,500,000,000 字节（约 3.26 GB）。开启后将在不切断首领战/大秘境的前提下按最少均分段数切分并逐段上传，全部成功后再按需删除原文件。");
+            advStack.Children.Add(_chkAutoSplit);
+
             _chkOpenReport = CreateCheckBox("上传成功后在浏览器打开报告", true);
             SetTip(_chkOpenReport, "每份日志上传完成后，用系统默认浏览器打开 Warcraft Logs 报告页。");
             advStack.Children.Add(_chkOpenReport);
@@ -664,6 +1029,7 @@ namespace ArchonBatchUpload
             RoutedEventHandler optChanged = delegate { UpdateOptionSummary(); };
             _chkAutoDelete.Checked += optChanged; _chkAutoDelete.Unchecked += optChanged;
             _chkSmartStaging.Checked += optChanged; _chkSmartStaging.Unchecked += optChanged;
+            _chkAutoSplit.Checked += optChanged; _chkAutoSplit.Unchecked += optChanged;
             _chkOpenReport.Checked += optChanged; _chkOpenReport.Unchecked += optChanged;
 
             Border advBtnBorder = new Border() { BorderBrush = P.Line, BorderThickness = new Thickness(0, 1, 0, 0), Margin = new Thickness(0, 8, 0, 8), Padding = new Thickness(0, 8, 0, 0) };
@@ -1240,14 +1606,29 @@ namespace ArchonBatchUpload
 
         private void UpdateOptionSummary()
         {
-            if (_txtOptionSummary == null || _chkAutoDelete == null || _chkSmartStaging == null || _chkOpenReport == null) return;
+            if (_txtOptionSummary == null || _chkAutoDelete == null || _chkSmartStaging == null || _chkAutoSplit == null || _chkOpenReport == null) return;
             bool del = _chkAutoDelete.IsChecked == true;
+            bool split = _chkAutoSplit.IsChecked == true;
             List<string> parts = new List<string>();
             parts.Add(del ? "删除本地原日志" : "保留本地原日志");
+            if (split) parts.Add("超大日志自动切分");
             if (_chkOpenReport.IsChecked == true) parts.Add("打开报告页");
-            if (_chkSmartStaging.IsChecked == true) parts.Add("中文路径自动中转");
+            if (_chkSmartStaging.IsChecked == true) parts.Add("中文路径中转");
             _txtOptionSummary.Text = string.Join(" · ", parts);
             _txtOptionSummary.Foreground = del ? P.AccentGold : P.Muted;
+
+            if (!_isUploading)
+            {
+                foreach (UploadFileItem item in _fileQueue)
+                {
+                    if (item.IsOversized && item.Status != null && item.Status.StartsWith("超限"))
+                    {
+                        item.Status = split
+                            ? string.Format("超限 (分{0}段)", CombatLogSplitter.EstimatePartCount(item.FileSize))
+                            : "超限 (>3.26GB)";
+                    }
+                }
+            }
         }
 
         private void RefreshArchonState()
@@ -2028,99 +2409,77 @@ namespace ArchonBatchUpload
             }
         }
 
-        private void ExecuteUploadQueue(CancellationToken token)
+        private string GetStageDirForFile(string filePath)
         {
-            string archonExe = "";
-            bool autoDelete = false;
-            bool smartStaging = true;
-            bool openReport = true;
+            string root = Path.GetPathRoot(filePath);
+            string sysRoot = Path.GetPathRoot(Environment.SystemDirectory);
+            string publicDir = Path.Combine(root, @"Users\Public");
+            return (!string.IsNullOrEmpty(sysRoot) &&
+                root.Equals(sysRoot, StringComparison.OrdinalIgnoreCase) &&
+                Directory.Exists(publicDir))
+                ? Path.Combine(publicDir, "_archon_stage")
+                : Path.Combine(root, "_archon_stage");
+        }
 
-            Dispatcher.Invoke(delegate {
-                archonExe = _txtArchonExe.Text.Trim();
-                autoDelete = _chkAutoDelete.IsChecked == true;
-                smartStaging = _chkSmartStaging.IsChecked == true;
-                openReport = _chkOpenReport.IsChecked == true;
-            });
+        private bool UploadSingleFileWithArchon(
+            string filePath,
+            string archonExe,
+            string archonExeName,
+            string archonLogDir,
+            bool smartStaging,
+            CancellationToken token,
+            out string reportCode,
+            out string errorMessage)
+        {
+            reportCode = null;
+            errorMessage = null;
 
-            string archonExeName = Path.GetFileName(archonExe);
-            string archonLogDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Archon App\logs");
+            KillArchonProcesses(archonExeName);
 
-            int total = _fileQueue.Count;
-            int successCount = 0;
-            int failCount = 0;
+            string uploadPath = filePath;
+            string stagedFile = null;
+            bool isStaged = false;
 
-            for (int i = 0; i < total; i++)
+            if (smartStaging && ContainsNonAscii(filePath))
             {
-                if (token.IsCancellationRequested) break;
+                string stageDir = GetStageDirForFile(filePath);
+                if (!_stagingDirsToClean.Contains(stageDir)) _stagingDirsToClean.Add(stageDir);
 
-                UploadFileItem item = _fileQueue[i];
-                int step = i + 1;
-
-                Dispatcher.Invoke(delegate {
-                    item.Status = "上传中...";
-                    _txtProgressStatus.Text = string.Format("正在处理 [{0}/{1}]: {2}", step, total, item.FileName);
-                    _progressBar.Value = (double)(step - 1) / total * 100;
-                });
-
-                Log(string.Format("\n>>> 正在处理 [{0}/{1}]: {2} ({3})", step, total, item.FileName, item.SizeDisplay));
-
-                // 启动前彻底清空残留进程
-                KillArchonProcesses(archonExeName);
-
-                // 智能中转处理：消除中文路径引起的 ENOENT 异常
-                string uploadPath = item.FilePath;
-                string stagedFile = null;
-                bool isStaged = false;
-
-                if (smartStaging && ContainsNonAscii(item.FilePath))
+                try
                 {
-                    string root = Path.GetPathRoot(item.FilePath);
-                    string sysRoot = Path.GetPathRoot(Environment.SystemDirectory);
-                    string publicDir = Path.Combine(root, @"Users\Public");
-                    string stageDir = (!string.IsNullOrEmpty(sysRoot) &&
-                        root.Equals(sysRoot, StringComparison.OrdinalIgnoreCase) &&
-                        Directory.Exists(publicDir))
-                        ? Path.Combine(publicDir, "_archon_stage")
-                        : Path.Combine(root, "_archon_stage");
-                    if (!_stagingDirsToClean.Contains(stageDir)) _stagingDirsToClean.Add(stageDir);
+                    if (!Directory.Exists(stageDir)) Directory.CreateDirectory(stageDir);
+                    stagedFile = Path.Combine(stageDir, Path.GetFileName(filePath));
+                    if (File.Exists(stagedFile)) File.Delete(stagedFile);
 
-                    try
+                    if (CreateHardLink(stagedFile, filePath, IntPtr.Zero))
                     {
-                        if (!Directory.Exists(stageDir)) Directory.CreateDirectory(stageDir);
-                        stagedFile = Path.Combine(stageDir, item.FileName);
-                        if (File.Exists(stagedFile)) File.Delete(stagedFile);
-
-                        // 优先创建 NTFS 硬链接 (0额外磁盘开销，毫秒生成)
-                        if (CreateHardLink(stagedFile, item.FilePath, IntPtr.Zero))
-                        {
-                            uploadPath = stagedFile;
-                            isStaged = true;
-                            Log("[COMPAT] 检测到路径含中文/特殊符号，已通过 NTFS 硬链接秒级建立纯净通道。");
-                        }
-                        else
-                        {
-                            // 降级为快速复制
-                            File.Copy(item.FilePath, stagedFile, true);
-                            uploadPath = stagedFile;
-                            isStaged = true;
-                            Log("[COMPAT] 已建立纯净临时中转副本。");
-                        }
+                        uploadPath = stagedFile;
+                        isStaged = true;
+                        Log("[COMPAT] 检测到路径含中文/特殊符号，已通过 NTFS 硬链接秒级建立纯净通道。");
                     }
-                    catch (Exception ex)
+                    else
                     {
-                        Log("[WARN] 创建中转通道异常: " + ex.Message + "，将回退使用原路径。");
-                        uploadPath = item.FilePath;
+                        File.Copy(filePath, stagedFile, true);
+                        uploadPath = stagedFile;
+                        isStaged = true;
+                        Log("[COMPAT] 已建立纯净临时中转副本。");
                     }
                 }
+                catch (Exception ex)
+                {
+                    Log("[WARN] 创建中转通道异常: " + ex.Message + "，将回退使用原路径。");
+                    uploadPath = filePath;
+                }
+            }
 
-                // 记录基线日志偏移
+            try
+            {
                 DateTime opStartTime = DateTime.Now;
                 string latestLogFile = GetLatestLogFile(archonLogDir);
                 long startOffset = (!string.IsNullOrEmpty(latestLogFile) && File.Exists(latestLogFile)) ? new FileInfo(latestLogFile).Length : 0;
                 string curLogFile = latestLogFile;
                 long curOffset = startOffset;
 
-                // 启动 Archon 执行单文件上传
                 try
                 {
                     ProcessStartInfo psi = new ProcessStartInfo();
@@ -2135,16 +2494,11 @@ namespace ArchonBatchUpload
                 catch (Exception ex)
                 {
                     Log("    [ERROR] 启动 Archon 客户端失败: " + ex.Message);
-                    Dispatcher.Invoke(delegate { item.Status = "启动失败"; });
-                    failCount++;
-                    if (isStaged && File.Exists(stagedFile)) try { File.Delete(stagedFile); } catch { }
-                    continue;
+                    errorMessage = "启动失败";
+                    return false;
                 }
 
-                string reportCode = null;
-                string errorMessage = null;
                 int maxTimeoutSeconds = 1800; // 30 分钟
-
                 while (!token.IsCancellationRequested)
                 {
                     Thread.Sleep(1200);
@@ -2155,7 +2509,6 @@ namespace ArchonBatchUpload
                         break;
                     }
 
-                    // 检查新日志
                     string activeLog = GetLatestLogFile(archonLogDir);
                     if (!string.IsNullOrEmpty(activeLog))
                     {
@@ -2194,7 +2547,7 @@ namespace ArchonBatchUpload
 
                                         if (newContent.Contains("file_too_large"))
                                         {
-                                            errorMessage = "文件大小超过 3.5GB 限制";
+                                            errorMessage = "文件大小超过 3.5GB (35e8) 限制";
                                             break;
                                         }
                                     }
@@ -2204,10 +2557,8 @@ namespace ArchonBatchUpload
                         catch { }
                     }
 
-                    // 检查进程是否已退出
                     if (Process.GetProcessesByName(Path.GetFileNameWithoutExtension(archonExeName)).Length == 0)
                     {
-                        // 进程退出做最后一次读取
                         if (!string.IsNullOrEmpty(curLogFile) && File.Exists(curLogFile))
                         {
                             try
@@ -2237,31 +2588,232 @@ namespace ArchonBatchUpload
                     }
                 }
 
-                // 清理本次中转通道
+                if (token.IsCancellationRequested && string.IsNullOrEmpty(reportCode))
+                {
+                    errorMessage = "已取消";
+                }
+
+                return !string.IsNullOrEmpty(reportCode);
+            }
+            finally
+            {
                 if (isStaged && File.Exists(stagedFile))
                 {
                     try { File.Delete(stagedFile); } catch { }
                 }
+            }
+        }
 
-                if (!string.IsNullOrEmpty(reportCode))
+        private void ExecuteUploadQueue(CancellationToken token)
+        {
+            string archonExe = "";
+            bool autoDelete = false;
+            bool smartStaging = true;
+            bool autoSplit = true;
+            bool openReport = true;
+
+            Dispatcher.Invoke(delegate {
+                archonExe = _txtArchonExe.Text.Trim();
+                autoDelete = _chkAutoDelete.IsChecked == true;
+                smartStaging = _chkSmartStaging.IsChecked == true;
+                autoSplit = _chkAutoSplit.IsChecked == true;
+                openReport = _chkOpenReport.IsChecked == true;
+            });
+
+            string archonExeName = Path.GetFileName(archonExe);
+            string archonLogDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Archon App\logs");
+
+            int total = _fileQueue.Count;
+            int successCount = 0;
+            int failCount = 0;
+
+            for (int i = 0; i < total; i++)
+            {
+                if (token.IsCancellationRequested) break;
+
+                UploadFileItem item = _fileQueue[i];
+                int step = i + 1;
+
+                if (autoSplit && item.FileSize > CombatLogSplitter.ARCHON_MAX_BYTES)
                 {
-                    string reportUrl = "https://cn.warcraftlogs.com/reports/" + reportCode;
-                    item.ReportCode = reportCode;
+                    Dispatcher.Invoke(delegate {
+                        item.Status = "扫描切点...";
+                        _txtProgressStatus.Text = string.Format("正在扫描切点 [{0}/{1}]: {2}", step, total, item.FileName);
+                        _progressBar.Value = (double)(step - 1) / total * 100;
+                    });
+                    Log(string.Format("\n>>> 正在处理超大日志 [{0}/{1}]: {2} ({3})", step, total, item.FileName, item.SizeDisplay));
+
+                    List<LogSplitSegment> segments = null;
+                    try
+                    {
+                        segments = CombatLogSplitter.ComputeSplitPlan(
+                            item.FilePath,
+                            CombatLogSplitter.SAFE_PART_MAX_BYTES,
+                            CombatLogSplitter.TARGET_PART_BYTES,
+                            token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        Dispatcher.Invoke(delegate { item.Status = "已取消"; });
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        failCount++;
+                        Log("    [ERROR] 扫描切分点失败: " + ex.Message);
+                        Dispatcher.Invoke(delegate { item.Status = "切分失败"; });
+                        continue;
+                    }
+
+                    Log(string.Format("[SPLIT] 已规划最少均分 {0} 段（按脱战间隙切分）：", segments.Count));
+                    foreach (LogSplitSegment s in segments)
+                    {
+                        Log(string.Format("    Part {0}/{1}: {2:F1} MB ({3})",
+                            s.Index, s.Total, (double)s.EstimatedBytes / (1024 * 1024), s.BoundaryReason));
+                    }
+
+                    string stageDir = GetStageDirForFile(item.FilePath);
+                    if (!_stagingDirsToClean.Contains(stageDir)) _stagingDirsToClean.Add(stageDir);
+                    try { if (!Directory.Exists(stageDir)) Directory.CreateDirectory(stageDir); } catch { }
+
+                    int partOk = 0;
+                    int partFail = 0;
+                    string firstCode = null;
+                    string firstUrl = null;
+                    string stamp = DateTime.Now.ToString("yyyyMMddHHmmss");
+
+                    foreach (LogSplitSegment seg in segments)
+                    {
+                        if (token.IsCancellationRequested) break;
+
+                        int segIdx = seg.Index;
+                        int segTotal = seg.Total;
+                        Dispatcher.Invoke(delegate {
+                            item.Status = string.Format("切分上传 {0}/{1}", segIdx, segTotal);
+                            _txtProgressStatus.Text = string.Format("正在处理 [{0}/{1}] 第 {2}/{3} 段: {4}",
+                                step, total, segIdx, segTotal, item.FileName);
+                            _progressBar.Value = ((double)(step - 1) + (double)(segIdx - 1) / segTotal) / total * 100;
+                        });
+
+                        string partPath = Path.Combine(stageDir, string.Format("split_{0}_p{1}of{2}.txt", stamp, segIdx, segTotal));
+                        try
+                        {
+                            CombatLogSplitter.WriteSegmentToFile(item.FilePath, seg, partPath, token);
+                            Log(string.Format("[SPLIT] 已写出第 {0}/{1} 段临时文件 ({2:F1} MB)",
+                                segIdx, segTotal, (double)new FileInfo(partPath).Length / (1024 * 1024)));
+
+                            string reportCode;
+                            string errorMessage;
+                            if (UploadSingleFileWithArchon(partPath, archonExe, archonExeName, archonLogDir, false, token, out reportCode, out errorMessage))
+                            {
+                                string reportUrl = "https://cn.warcraftlogs.com/reports/" + reportCode;
+                                if (firstCode == null) { firstCode = reportCode; firstUrl = reportUrl; }
+                                partOk++;
+                                _generatedReports.Add(reportUrl);
+                                Log(string.Format("    [SUCCESS] 第 {0}/{1} 段报告代码: {2}", segIdx, segTotal, reportCode));
+                                Log(string.Format("    [SUCCESS] 第 {0}/{1} 段报告链接: {2}", segIdx, segTotal, reportUrl));
+                                KillArchonProcesses(archonExeName);
+                                if (openReport)
+                                {
+                                    try { Process.Start(reportUrl); } catch { }
+                                }
+                            }
+                            else
+                            {
+                                partFail++;
+                                Log(string.Format("    [ERROR] 第 {0}/{1} 段上传失败: {2}", segIdx, segTotal, errorMessage ?? "未知错误"));
+                                KillArchonProcesses(archonExeName);
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            KillArchonProcesses(archonExeName);
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            partFail++;
+                            Log(string.Format("    [ERROR] 第 {0}/{1} 段处理异常: {2}", segIdx, segTotal, ex.Message));
+                            KillArchonProcesses(archonExeName);
+                        }
+                        finally
+                        {
+                            if (File.Exists(partPath))
+                            {
+                                try { File.Delete(partPath); } catch { }
+                            }
+                        }
+
+                        if (!token.IsCancellationRequested && segIdx < segTotal) Thread.Sleep(1500);
+                    }
+
+                    if (partOk == segments.Count && partFail == 0 && !token.IsCancellationRequested)
+                    {
+                        item.ReportCode = firstCode;
+                        item.ReportUrl = firstUrl;
+                        successCount++;
+                        Dispatcher.Invoke(delegate {
+                            item.Status = string.Format("已完成 ({0}段)", segments.Count);
+                        });
+                        if (autoDelete && File.Exists(item.FilePath))
+                        {
+                            try
+                            {
+                                File.Delete(item.FilePath);
+                                Log(string.Format("    [CLEAN] 全部 {0} 段已上传成功，已删除本地原日志: {1}", segments.Count, item.FileName));
+                            }
+                            catch (Exception ex)
+                            {
+                                Log(string.Format("    [WARN] 删除本地原文件失败 (可能魔兽世界正在运行占用): {0}", ex.Message));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        failCount++;
+                        if (firstUrl != null)
+                        {
+                            item.ReportCode = firstCode;
+                            item.ReportUrl = firstUrl;
+                        }
+                        string failText = partOk > 0
+                            ? string.Format("部分失败 ({0}/{1})", partOk, segments.Count)
+                            : "切分上传失败";
+                        Dispatcher.Invoke(delegate { item.Status = failText; });
+                        Log(string.Format("    [WARN] 分段未全部完成 ({0}/{1})，已保留本地原始超大日志: {2}", partOk, segments.Count, item.FileName));
+                    }
+
+                    Thread.Sleep(1500);
+                    continue;
+                }
+
+                Dispatcher.Invoke(delegate {
+                    item.Status = "上传中...";
+                    _txtProgressStatus.Text = string.Format("正在处理 [{0}/{1}]: {2}", step, total, item.FileName);
+                    _progressBar.Value = (double)(step - 1) / total * 100;
+                });
+
+                Log(string.Format("\n>>> 正在处理 [{0}/{1}]: {2} ({3})", step, total, item.FileName, item.SizeDisplay));
+
+                string singleCode;
+                string singleErr;
+                if (UploadSingleFileWithArchon(item.FilePath, archonExe, archonExeName, archonLogDir, smartStaging, token, out singleCode, out singleErr))
+                {
+                    string reportUrl = "https://cn.warcraftlogs.com/reports/" + singleCode;
+                    item.ReportCode = singleCode;
                     item.ReportUrl = reportUrl;
                     successCount++;
                     _generatedReports.Add(reportUrl);
 
-                    Log(string.Format("    [SUCCESS] 报告代码: {0}", reportCode));
+                    Log(string.Format("    [SUCCESS] 报告代码: {0}", singleCode));
                     Log(string.Format("    [SUCCESS] 报告链接: {0}", reportUrl));
 
                     Dispatcher.Invoke(delegate {
                         item.Status = "已完成";
                     });
 
-                    // 彻底关闭 Archon 进程树
                     KillArchonProcesses(archonExeName);
 
-                    // 自动删除原日志
                     if (autoDelete && File.Exists(item.FilePath))
                     {
                         try
@@ -2283,9 +2835,9 @@ namespace ArchonBatchUpload
                 else
                 {
                     failCount++;
-                    Log(string.Format("    [ERROR] 上传失败: {0}", errorMessage ?? "未知错误"));
+                    Log(string.Format("    [ERROR] 上传失败: {0}", singleErr ?? "未知错误"));
                     Dispatcher.Invoke(delegate {
-                        item.Status = "失败: " + (errorMessage ?? "未知错误");
+                        item.Status = (singleErr == "启动失败") ? "启动失败" : ("失败: " + (singleErr ?? "未知错误"));
                     });
                     KillArchonProcesses(archonExeName);
                 }
