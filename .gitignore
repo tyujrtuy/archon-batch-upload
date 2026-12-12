@@ -1,0 +1,9 @@
+﻿# Build outputs & compiled binaries
+build/
+*.exe
+*.tmp
+*.log
+*.zip
+
+# Local personal handoff notes
+docs/HANDOFF.md
